@@ -1,11 +1,14 @@
 import asyncio
-import atexit
 import json
+import os
 import signal
+from contextlib import asynccontextmanager
 from pathlib import Path
 
+import anyio
 from mcp.server.fastmcp import FastMCP
 
+from appsmith_mcp import bidi
 from appsmith_mcp.bidi import BiDiClient
 from appsmith_mcp.defaults import (
     DATASOURCE_CONFIG_DEFAULTS,
@@ -25,10 +28,7 @@ from appsmith_mcp.snippets import (
     CREATE_QUERIES_JS,
     DELETE_APP_JS,
     DELETE_CUSTOM_THEMES_JS,
-    DELETE_DATASOURCES_JS,
-    DELETE_JS_OBJECTS_JS,
-    DELETE_PAGES_JS,
-    DELETE_QUERIES_JS,
+    DELETE_ENTITIES_JS,
     DELETE_WIDGETS_JS,
     DUMP_STATE_JS,
     EXECUTE_JS_FUNCTIONS_JS,
@@ -65,9 +65,39 @@ from appsmith_mcp.snippets import (
     UPDATE_WIDGETS_JS,
 )
 
-mcp = FastMCP("appsmith-mcp")
 client = BiDiClient()
 ready = False
+
+
+@asynccontextmanager
+async def _lifespan(_server):
+    """End the BiDi session when the MCP client goes away: Firefox allows only one, and a session
+    left behind blocks the next connection. It has to happen here, in the event loop that owns the
+    socket."""
+    interrupted = False
+    try:
+        yield
+    except asyncio.CancelledError:
+        interrupted = True
+        raise
+    finally:
+        with anyio.CancelScope(shield=True):
+            await client.close()
+        if interrupted:
+            os._exit(0)  # a normal exit would wait for the thread that reads stdin
+
+
+mcp = FastMCP("appsmith-mcp", lifespan=_lifespan)
+
+# How long (ms) a snippet waits for the editor to finish one create, delete or rename, and for the
+# server to have a JS object's new code.
+SAGA_WAIT_MS = 8000
+JS_SAVE_WAIT_MS = 10000
+
+
+def _batch_timeout(entries, wait_ms: int) -> float:
+    """Seconds for a snippet that handles `entries` one at a time, each waiting up to `wait_ms`."""
+    return bidi.DEFAULT_TIMEOUT + len(entries or []) * wait_ms / 1000
 
 # Per-widget-type property schemas (defaults + configurable properties), dumped from Appsmith.
 WIDGET_PROPS = json.loads((Path(__file__).parent / "widget_props.json").read_text())
@@ -109,6 +139,16 @@ async def ensure_ready():
             return
         await asyncio.sleep(1)
     raise RuntimeError("Could not find Redux store after 30s. Are you logged in and on an editor page?")
+
+
+async def _delete_entities(kind: str, ids: list[str]) -> list:
+    await ensure_ready()
+    raw = await client.run_snippet(
+        DELETE_ENTITIES_JS,
+        json_constants={"KIND": kind, "IDS": ids or [], "WAIT_MS": SAGA_WAIT_MS},
+        timeout=_batch_timeout(ids, SAGA_WAIT_MS),
+    )
+    return raw if isinstance(raw, list) else []
 
 
 @mcp.tool()
@@ -318,12 +358,14 @@ async def set_widget_bounds(updates: list[dict]) -> list:
 async def rename_widgets(updates: list[dict]) -> list:
     """Rename multiple widgets in one tool call. Each entry is `{"widget_id": <id>,
     "new_name": <str>}`. New names must be valid Appsmith identifiers (alphanumeric,
-    can't start with a digit, no spaces) — Appsmith may reject conflicts."""
+    can't start with a digit, no spaces). Each result has the `appliedName`, plus an `error`
+    when Appsmith rejected the new name."""
     await ensure_ready()
     raw = await client.run_snippet(
         RENAME_WIDGETS_JS,
-        json_constants={"UPDATES": updates or []},
+        json_constants={"UPDATES": updates or [], "WAIT_MS": SAGA_WAIT_MS},
         wait_for_save=True,
+        timeout=_batch_timeout(updates, SAGA_WAIT_MS),
     )
     return raw if isinstance(raw, list) else []
 
@@ -386,24 +428,21 @@ async def check_layout() -> list:
 
 @mcp.tool()
 async def create_pages(names: list[str]) -> list:
-    """Create multiple blank pages in the current application in one tool call."""
+    """Create multiple blank pages in the current application in one tool call. Each result has
+    the new `pageId`, or an `error` when the page did not appear."""
     await ensure_ready()
     raw = await client.run_snippet(
         CREATE_PAGES_JS,
-        json_constants={"NAMES": names or []},
+        json_constants={"NAMES": names or [], "WAIT_MS": SAGA_WAIT_MS},
+        timeout=_batch_timeout(names, SAGA_WAIT_MS),
     )
     return raw if isinstance(raw, list) else []
 
 
 @mcp.tool()
 async def delete_pages(page_ids: list[str]) -> list:
-    """Delete multiple pages in one tool call."""
-    await ensure_ready()
-    raw = await client.run_snippet(
-        DELETE_PAGES_JS,
-        json_constants={"PAGE_IDS": page_ids or []},
-    )
-    return raw if isinstance(raw, list) else []
+    """Delete multiple pages in one tool call. Each result has `deleted: true` or an `error`."""
+    return await _delete_entities("page", page_ids)
 
 
 @mcp.tool()
@@ -512,13 +551,8 @@ async def execute_queries(query_ids: list[str]) -> list:
 
 @mcp.tool()
 async def delete_queries(query_ids: list[str]) -> list:
-    """Delete multiple queries in one tool call."""
-    await ensure_ready()
-    raw = await client.run_snippet(
-        DELETE_QUERIES_JS,
-        json_constants={"ACTION_IDS": query_ids or []},
-    )
-    return raw if isinstance(raw, list) else []
+    """Delete multiple queries in one tool call. Each result has `deleted: true` or an `error`."""
+    return await _delete_entities("query", query_ids)
 
 
 @mcp.tool()
@@ -538,13 +572,9 @@ async def update_datasources(updates: list[dict]) -> list:
 
 @mcp.tool()
 async def delete_datasources(datasource_ids: list[str]) -> list:
-    """Delete multiple datasources in one tool call."""
-    await ensure_ready()
-    raw = await client.run_snippet(
-        DELETE_DATASOURCES_JS,
-        json_constants={"DATASOURCE_IDS": datasource_ids or []},
-    )
-    return raw if isinstance(raw, list) else []
+    """Delete multiple datasources in one tool call. Each result has `deleted: true` or an
+    `error`."""
+    return await _delete_entities("datasource", datasource_ids)
 
 
 @mcp.tool()
@@ -742,12 +772,13 @@ async def patch_js_objects(edits: list[dict]) -> list:
     edit fails unless `replace_all` is true (then every occurrence is replaced).
 
     Per-edit result reports `replacements` (count) or an `error` (target not
-    found / `old` not found / ambiguous match)."""
+    found / `old` not found / ambiguous match). `persisted` is true once the server
+    has the new code. Edits of the same object are saved together."""
     await ensure_ready()
     raw = await client.run_snippet(
         PATCH_JS_OBJECTS_JS,
-        json_constants={"EDITS": edits or []},
-        wait_for_save=True,
+        json_constants={"EDITS": edits or [], "SAVE_WAIT_MS": JS_SAVE_WAIT_MS},
+        timeout=_batch_timeout(edits, JS_SAVE_WAIT_MS),
     )
     return raw if isinstance(raw, list) else []
 
@@ -888,7 +919,7 @@ async def update_custom_widget(
     if name is not None:
         raw = await client.run_snippet(
             RENAME_WIDGETS_JS,
-            json_constants={"UPDATES": [{"widget_id": widget_id, "new_name": name}]},
+            json_constants={"UPDATES": [{"widget_id": widget_id, "new_name": name}], "WAIT_MS": SAGA_WAIT_MS},
             wait_for_save=True,
         )
         result["rename"] = raw[0] if isinstance(raw, list) and raw else raw
@@ -966,23 +997,21 @@ async def create_js_objects(objects: list[dict]) -> list:
 
 @mcp.tool()
 async def delete_js_objects(js_object_ids: list[str]) -> list:
-    """Delete multiple JS objects in one tool call."""
-    await ensure_ready()
-    raw = await client.run_snippet(
-        DELETE_JS_OBJECTS_JS,
-        json_constants={"COLLECTION_IDS": js_object_ids or []},
-    )
-    return raw if isinstance(raw, list) else []
+    """Delete multiple JS objects in one tool call. Each result has `deleted: true` or an
+    `error`."""
+    return await _delete_entities("js_object", js_object_ids)
 
 
 @mcp.tool()
 async def update_js_objects(updates: list[dict]) -> list:
     """Replace the source of multiple JS objects in one tool call. Each entry is
-    `{"js_object_id", "body"}`. Function names are re-parsed by Appsmith from each body."""
+    `{"js_object_id", "body"}`. Function names are re-parsed by Appsmith from each body
+    and returned as `functionNames`. `persisted` is true once the server has the new code."""
     await ensure_ready()
     raw = await client.run_snippet(
         UPDATE_JS_OBJECTS_JS,
-        json_constants={"UPDATES": updates or []},
+        json_constants={"UPDATES": updates or [], "SAVE_WAIT_MS": JS_SAVE_WAIT_MS},
+        timeout=_batch_timeout(updates, JS_SAVE_WAIT_MS),
     )
     return raw if isinstance(raw, list) else []
 
@@ -1044,22 +1073,9 @@ async def refresh_page() -> dict:
 
 
 def main():
-    atexit.register(_shutdown)
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            signal.signal(sig, lambda *_: (_shutdown(), exit(0)))
-        except Exception:
-            pass
+    # SIGTERM would kill the process with the session still open; as an interrupt, _lifespan runs.
+    signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
     mcp.run()
-
-
-def _shutdown():
-    if client.ws is None:
-        return
-    try:
-        asyncio.run(client.close())
-    except Exception:
-        pass
 
 
 if __name__ == "__main__":

@@ -6,6 +6,8 @@ import websockets
 from appsmith_mcp.config import BIDI_WS_URL
 from appsmith_mcp.snippets import SAVE_WAIT_JS
 
+DEFAULT_TIMEOUT = 60  # seconds to wait for the answer to one BiDi command
+
 
 def build_snippet_script(snippet, json_constants=None, wait_for_save=False):
     """Compose the page-context expression for a snippet: JSON constants become scoped
@@ -99,19 +101,7 @@ class BiDiClient:
 
     async def close(self):
         """Cleanly end the BiDi session and close the websocket so Firefox frees the slot."""
-        if self.ws is not None:
-            try:
-                await self._send("session.end", {})
-            except Exception:
-                pass
-            try:
-                await self.ws.close()
-            except Exception:
-                pass
-        self.ws = None
-        self.session_id = None
-        self.context_id = None
-        self.next_id = 1
+        await self.reset()
 
     async def navigate(self, url):
         await self._send("browsingContext.navigate", {
@@ -134,16 +124,16 @@ class BiDiClient:
             None,
         )
 
-    async def run_snippet(self, snippet, json_constants=None, wait_for_save=False):
+    async def run_snippet(self, snippet, json_constants=None, wait_for_save=False, timeout=DEFAULT_TIMEOUT):
         """Run a fixed JS snippet. `json_constants` is a dict of name->python value;
         each value is JSON-serialized and injected as scoped consts. When
         `wait_for_save` is set, the result is passed through SAVE_WAIT_JS, which
         resolves once the page save-cycle has settled so a follow-up call can't
         race a rollback. The snippet itself is fixed code authored in this repo —
         never accept snippets from tool input."""
-        return await self._evaluate(build_snippet_script(snippet, json_constants, wait_for_save))
+        return await self._evaluate(build_snippet_script(snippet, json_constants, wait_for_save), timeout)
 
-    async def _send(self, method, params, timeout=60):
+    async def _send(self, method, params, timeout=DEFAULT_TIMEOUT):
         async with self.lock:
             if self.ws is None:
                 raise ConnectionError("not connected to Firefox")
@@ -168,13 +158,13 @@ class BiDiClient:
                     "partially; re-read state before retrying."
                 ) from exc
 
-    async def _evaluate(self, expression):
+    async def _evaluate(self, expression, timeout=DEFAULT_TIMEOUT):
         result = await self._send("script.evaluate", {
             "expression": expression,
             "target": {"context": self.context_id},
             "awaitPromise": True,
             "resultOwnership": "none",
-        })
+        }, timeout)
         if result.get("type") == "exception":
             ex = result.get("exceptionDetails", {})
             text = ex.get("text", "Unknown evaluation error")
@@ -185,11 +175,22 @@ class BiDiClient:
         return self._unwrap_remote_value(result.get("result"))
 
     @staticmethod
-    def _unwrap_remote_value(remote_value):
-        """Convert a BiDi RemoteValue dict into a plain Python value."""
+    def _unwrap_remote_value(remote_value, seen=None):
+        """Convert a BiDi RemoteValue dict into a plain Python value. An object met more than once
+        in the result comes whole only the first time; after that Firefox sends just the
+        `internalId` both share, which `seen` resolves (None for an object inside itself)."""
         if remote_value is None:
             return None
+        seen = {} if seen is None else seen
         t = remote_value.get("type")
+        internal_id = remote_value.get("internalId")
+        if t in ("array", "object") and internal_id:
+            if "value" not in remote_value:
+                original = seen.get(internal_id)
+                return BiDiClient._unwrap_remote_value({"type": t, "value": original}, seen) if original is not None else None
+            children = BiDiClient._unwrap_remote_value({"type": t, "value": remote_value["value"]}, seen)
+            seen[internal_id] = remote_value["value"]
+            return children
         if t in ("string", "number", "boolean"):
             return remote_value.get("value")
         if t == "null":
@@ -197,10 +198,10 @@ class BiDiClient:
         if t == "undefined":
             return None
         if t == "array":
-            return [BiDiClient._unwrap_remote_value(x) for x in remote_value.get("value", [])]
+            return [BiDiClient._unwrap_remote_value(x, seen) for x in remote_value.get("value", [])]
         if t == "object":
             return {
-                BiDiClient._unwrap_remote_value(k) if isinstance(k, dict) else k: BiDiClient._unwrap_remote_value(val)
+                BiDiClient._unwrap_remote_value(k, seen) if isinstance(k, dict) else k: BiDiClient._unwrap_remote_value(val, seen)
                 for k, val in remote_value.get("value", [])
             }
         return remote_value

@@ -39,6 +39,9 @@ const __state = {
   evaluations: { tree: {} },
 };
 let __n = 1;
+const __pending = {};  // saga name -> timer, for the debounced / takeLatest / takeLeading ones
+const __savedJs = JSON.parse(JSON.stringify((__SEED.jsActions || []).map(j => j.config)));  // the server's copies
+const __notify = () => { for (const fn of __subs) fn(); };
 const __subs = new Set();
 globalThis.window = globalThis;
 globalThis.document = { cookie: "XSRF-TOKEN=x", location: { href: __SEED.url || "http://appsmith/app/a/page1-p1/edit" } };
@@ -65,6 +68,52 @@ window.__store = {
       };
       const parent = cw[p.widgetId];
       if (parent) parent.children = [...(parent.children || []), p.newWidgetId];
+    } else if (a.type === "UPDATE_WIDGET_NAME_INIT") {
+      // takeLatest: a second rename cancels the first. A name in use is refused.
+      clearTimeout(__pending.rename);
+      __pending.rename = setTimeout(() => {
+        if (Object.values(cw).some(w => w.widgetName === a.payload.newName)) return;
+        cw[a.payload.id].widgetName = a.payload.newName;
+        __notify();
+      }, 30);
+    } else if (a.type === "CREATE_PAGE_INIT") {
+      // takeLeading: a create dispatched while another one runs is dropped.
+      if (!__pending.createPage) {
+        __pending.createPage = setTimeout(() => {
+          __pending.createPage = null;
+          if ((__SEED.rejectPages || []).includes(a.payload.name)) return;
+          const list = __state.entities.pageList;
+          __state.entities.pageList = { ...list, pages: [...list.pages, { pageId: "newpage" + (__n++), pageName: a.payload.name }] };
+          __notify();
+        }, 30);
+      }
+    } else if (["DELETE_PAGE_INIT", "DELETE_ACTION_INIT", "DELETE_JS_ACTION_INIT", "DELETE_DATASOURCE_INIT"].includes(a.type)) {
+      // takeLatest: a second delete cancels the first before the editor drops the entity.
+      const id = a.payload.id, e = __state.entities;
+      clearTimeout(__pending[a.type]);
+      __pending[a.type] = setTimeout(() => {
+        if ((__SEED.undeletable || []).includes(id)) return;
+        if (a.type === "DELETE_PAGE_INIT") e.pageList = { ...e.pageList, pages: e.pageList.pages.filter(p => p.pageId !== id) };
+        if (a.type === "DELETE_ACTION_INIT") e.actions = e.actions.filter(x => x.config.id !== id);
+        if (a.type === "DELETE_JS_ACTION_INIT") e.jsActions = e.jsActions.filter(x => x.config.id !== id);
+        if (a.type === "DELETE_DATASOURCE_INIT") e.datasources = { list: e.datasources.list.filter(x => x.id !== id) };
+        __notify();
+      }, 30);
+    } else if (a.type === "UPDATE_JS_ACTION_BODY_INIT") {
+      // The reducer takes the body at once; the save is debounced across ALL JS objects, so of two
+      // dispatches in a row only the last is saved. The functions are re-parsed after the save.
+      const { id, body } = a.payload;
+      const col = __state.entities.jsActions.find(j => j.config.id === id);
+      col.config.body = body;
+      clearTimeout(__pending.jsBody);
+      __pending.jsBody = setTimeout(() => {
+        if ((__SEED.jsSaveFails || []).includes(id)) return;
+        __savedJs.find(c => c.id === id).body = body;
+        setTimeout(() => {
+          col.config.actions = [...body.matchAll(/(\w+)\s*\(\)\s*\{/g)].map(m => ({ name: m[1] }));
+          __notify();
+        }, 50);
+      }, 100);
     } else if (a.type === "RUN_QUERY_MODULE_INSTANCE_INIT") {
       // Emulates the editor running a query-module instance: its public action gets the result.
       const pub = (__state.entities.moduleInstanceEntities.actions || [])
@@ -96,6 +145,9 @@ globalThis.fetch = async (url, opts = {}) => {
   let body = opts.body;
   try { body = body ? JSON.parse(body) : body; } catch (e) {}
   __log.fetches.push({ url, method: opts.method || "GET", body });
+  if (url.startsWith("/api/v1/collections/actions?pageId=")) {
+    return { status: 200, ok: true, json: async () => ({ data: JSON.parse(JSON.stringify(__savedJs)) }) };
+  }
   const hit = (__SEED.responses || []).find(r => url.includes(r.match) && (!r.method || r.method === (opts.method || "GET")));
   const status = hit ? (hit.status || 200) : 200;
   // `bodies` answers successive calls in order (the last one repeats).
@@ -115,7 +167,7 @@ const __script = fs.readFileSync(process.argv[3], "utf8");
   try { result = await eval(__script); } catch (e) { error = String(e && e.stack || e); }
   process.stdout.write(JSON.stringify({
     result, error,
-    widgets: __state.entities.canvasWidgets,
+    widgets: __state.entities.canvasWidgets, entities: __state.entities, savedJs: __savedJs,
     dispatched: __log.dispatched, fetches: __log.fetches,
   }));
   process.exit(0);
@@ -144,7 +196,7 @@ class FakeClient:
     async def reset(self):
         return None
 
-    async def run_snippet(self, snippet, json_constants=None, wait_for_save=False):
+    async def run_snippet(self, snippet, json_constants=None, wait_for_save=False, timeout=None):
         script = build_snippet_script(snippet, json_constants, wait_for_save)
         with tempfile.TemporaryDirectory() as tmp:
             seed_path = Path(tmp) / "seed.json"
