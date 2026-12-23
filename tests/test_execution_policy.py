@@ -84,10 +84,26 @@ class SqlReadOnlyPolicyTests(unittest.TestCase):
             ("mysql-plugin", "SELECT 1 #'\n; DELETE FROM t; -- '"),
             # MySQL: block comments do not nest, so the first */ closes the comment.
             ("mysql-plugin", "SELECT 1 /* /* */ ; DELETE FROM t /* */"),
+            # MySQL: "--" without whitespace after it is not a comment.
+            ("mysql-plugin", "SELECT 5--1; DELETE FROM t"),
+            # MySQL/MariaDB: the content of these comments is executed.
+            ("mysql-plugin", "SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */"),
+            ("mysql-plugin", "SELECT 1 /*M! INTO OUTFILE '/tmp/x' */"),
+            # Postgres: brackets are array syntax, so a quoted ']' does not close them.
+            ("postgres-plugin", "SELECT a[']'::int]; DELETE FROM t; --'"),
         )
         for plugin, sql in hidden:
             with self.subTest(sql=sql):
                 self.assert_blocked(sql, plugin)
+
+    def test_dialect_rules_do_not_block_common_reads(self):
+        for plugin, sql in (
+            ("mssql-plugin", "SELECT [set], [O'Brien] FROM t --don't update"),
+            ("mysql-plugin", "SELECT `set` FROM t -- don't update"),
+            ("postgres-plugin", "SELECT tags[1], ARRAY[1, 2] FROM t"),
+        ):
+            with self.subTest(sql=sql):
+                self.assert_allowed(sql, plugin)
 
     def test_blocks_unterminated_literals_and_comments(self):
         for sql in ("SELECT 'open", "SELECT 1 /* open", "SELECT [open", 'SELECT "open'):
@@ -118,6 +134,8 @@ class NonSqlReadOnlyPolicyTests(unittest.TestCase):
             "subscription Events { event { id } }",
             # A '#' inside a string must not hide the rest of the line as a comment.
             'query A { a(x: "#") } mutation B { deleteAll }',
+            # An escaped \""" does not close a block string.
+            'query A { a(x: """ \\""" """) } mutation B { b(y: """z""") }',
         )
         for body in safe:
             with self.subTest(body=body):
@@ -133,6 +151,8 @@ class NonSqlReadOnlyPolicyTests(unittest.TestCase):
             ("COUNT", {}),
             ("DISTINCT", {}),
             ("AGGREGATE", {"aggregate": {"pipeline": {"data": '[{"$match": {}}]'}}}),
+            ("AGGREGATE", {"aggregate": {"pipeline": {
+                "data": "[{$group: {_id: null, all: {$mergeObjects: '$a'}}}]"}}}),
         ):
             with self.subTest(command=command):
                 decision = assess_query_action(
@@ -140,7 +160,13 @@ class NonSqlReadOnlyPolicyTests(unittest.TestCase):
                 )
                 self.assertTrue(decision.allowed, decision.reason)
 
-        for pipeline in ('[{"$out": "copy"}]', '[{"$merge": "copy"}]'):
+        for pipeline in (
+            '[{"$out": "copy"}]',
+            '[{"$merge": "copy"}]',
+            "[{$out: 'copy'}]",
+            "[{ $merge : {into: 'copy'} }]",
+            "[{'\\u0024out': 'copy'}]",
+        ):
             with self.subTest(pipeline=pipeline):
                 decision = assess_query_action(
                     action(

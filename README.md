@@ -181,7 +181,7 @@ configuration. Anything the policy cannot classify as a read is returned with
 - **SQL** (MSSQL, MySQL, Oracle, Postgres, Redshift, Snowflake): a single `SELECT` or
   `WITH ... SELECT`, with no write or administrative keyword (`INSERT`, `UPDATE`, `DELETE`,
   `MERGE`, `EXEC`, `INTO`, `SET`, DDL, ...). Text that the engines' lexical rules could read
-  differently (backslash escapes, nested comments, `#` comments, dollar quoting) must be a
+  differently (backslash escapes, nested comments, `#` comments, dollar quoting, brackets) must be a
   single read under every interpretation, and unterminated literals or comments are blocked.
 - **REST API**: `GET` and `HEAD` only.
 - **GraphQL**: queries only; mutations and subscriptions are blocked.

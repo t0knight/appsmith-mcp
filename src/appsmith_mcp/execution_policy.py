@@ -91,14 +91,26 @@ class _SqlDialect:
     nested_comments: bool  # T-SQL/Postgres nest /* /* */ */; MySQL closes at the first */
     hash_comments: bool  # MySQL: '#' starts a line comment; T-SQL: #temp is a table name
     dollar_quotes: bool  # Postgres/Snowflake: $$...$$ and $tag$...$tag$ are string literals
+    bracket_identifiers: bool  # T-SQL: [name] is a quoted identifier; Postgres: array syntax
+    dash_needs_space: bool  # MySQL: "--" starts a comment only before whitespace (5--1 is 6)
 
 
 # A text that hides a statement inside a literal or comment under one engine's rules can
 # expose it under another's. The policy cannot rely on the plugin name alone to pick the
 # rules, so SQL is allowed only when every interpretation agrees that it is a single read.
-_SQL_DIALECTS = tuple(
-    _SqlDialect(*flags) for flags in itertools.product((False, True), repeat=4)
-)
+# Two rules are certain for one engine and are pinned there, to avoid needless false positives.
+def _sql_dialects(plugin: str) -> tuple[_SqlDialect, ...]:
+    brackets = (True,) if plugin == "mssql-plugin" else (False, True)
+    dash_needs_space = plugin == "mysql-plugin"
+    return tuple(
+        _SqlDialect(*flags, bracket_identifiers=bracket, dash_needs_space=dash_needs_space)
+        for flags in itertools.product((False, True), repeat=4)
+        for bracket in brackets
+    )
+
+
+# MySQL and MariaDB execute the content of /*! ... */ and /*M! ... */.
+_EXECUTABLE_COMMENT = re.compile(r"/\*M?!", re.IGNORECASE)
 
 _IDENTIFIER_CHAR = re.compile(r"[A-Za-z0-9_$]")
 _DOLLAR_TAG = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
@@ -121,7 +133,10 @@ def _mask_sql_literals_and_comments(sql: str, dialect: _SqlDialect) -> str | Non
         char = sql[i]
         nxt = sql[i + 1] if i + 1 < size else ""
 
-        if (char == "-" and nxt == "-") or (char == "#" and dialect.hash_comments):
+        dash_comment = sql.startswith("--", i) and (
+            not dialect.dash_needs_space or i + 2 >= size or sql[i + 2].isspace()
+        )
+        if dash_comment or (char == "#" and dialect.hash_comments):
             end = i
             while end < size and sql[end] not in "\r\n":
                 end += 1
@@ -163,7 +178,7 @@ def _mask_sql_literals_and_comments(sql: str, dialect: _SqlDialect) -> str | Non
                 i = end
                 continue
 
-        if char in ("'", '"', "`", "["):
+        if char in ("'", '"', "`") or (char == "[" and dialect.bracket_identifiers):
             closing = "]" if char == "[" else char
             end = i + 1
             while True:
@@ -214,11 +229,13 @@ def _assess_sql_code(code: str | None) -> PolicyDecision:
     return _allowed("SQL SELECT")
 
 
-def _assess_sql(config: Mapping[str, Any]) -> PolicyDecision:
+def _assess_sql(config: Mapping[str, Any], plugin: str) -> PolicyDecision:
     sql = config.get("body")
     if not isinstance(sql, str) or not sql.strip():
         return _blocked("missing or empty SQL")
-    for dialect in _SQL_DIALECTS:
+    if plugin == "mysql-plugin" and _EXECUTABLE_COMMENT.search(sql):
+        return _blocked("executable MySQL comment")
+    for dialect in _sql_dialects(plugin):
         decision = _assess_sql_code(_mask_sql_literals_and_comments(sql, dialect))
         if not decision.allowed:
             return decision
@@ -233,7 +250,10 @@ def _assess_rest(config: Mapping[str, Any]) -> PolicyDecision:
 
 
 # Block strings first, then plain strings, so a '#' inside a string is not read as a comment.
-_GRAPHQL_STRING = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"')
+# \""" is an escaped delimiter inside a block string and does not close it.
+_GRAPHQL_STRING = re.compile(
+    r'"""(?:\\"""|(?!""")[\s\S])*"""|"(?:\\.|[^"\\\n])*"'
+)
 
 
 def _assess_graphql(config: Mapping[str, Any]) -> PolicyDecision:
@@ -265,7 +285,9 @@ def _contains_mongo_write_stage(value: Any) -> bool:
         try:
             decoded = json.loads(value)
         except (TypeError, ValueError):
-            return bool(re.search(r"(?i)[\"']\$(out|merge)[\"']\s*:", value))
+            # Not strict JSON. MongoDB also accepts unquoted keys and unicode escapes, so look
+            # for the stage name anywhere and reject escapes that could spell it.
+            return bool(re.search(r"(?i)\$(out|merge)\b|\\u", value))
         return _contains_mongo_write_stage(decoded)
     return False
 
@@ -296,7 +318,7 @@ def assess_query_action(action: Mapping[str, Any]) -> PolicyDecision:
         return _blocked("missing query configuration")
 
     if plugin in SQL_PLUGINS:
-        return _assess_sql(config)
+        return _assess_sql(config, plugin)
     if plugin == "restapi-plugin":
         return _assess_rest(config)
     if plugin == "graphql-plugin":
