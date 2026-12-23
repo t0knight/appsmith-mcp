@@ -1,5 +1,7 @@
-(() => {
+(async () => {
+    const saveJsBody = __SAVE_JS_BODY__;
     const out = [];
+    const work = new Map();  // target id -> { body, results }: edits of one object build on each other
     for (const e of EDITS) {
         const r = { target_id: e.target_id };
         if (!e.old) { out.push({ ...r, error: "`old` is empty" }); continue; }
@@ -7,7 +9,7 @@
         const col = (window.__store.getState().entities.jsActions || []).find(j => j.config?.id === e.target_id);
         if (!col) { out.push({ ...r, error: "js object not found" }); continue; }
 
-        const source = col.config?.body;
+        const source = work.get(e.target_id)?.body ?? col.config?.body;
         if (typeof source !== "string") {
             out.push({ ...r, error: "target code is not a string" });
             continue;
@@ -27,11 +29,13 @@
             ? source.split(e.old).join(e.new)
             : source.slice(0, source.indexOf(e.old)) + e.new + source.slice(source.indexOf(e.old) + e.old.length);
 
-        window.__store.dispatch({
-            type: "UPDATE_JS_ACTION_BODY_INIT",
-            payload: { id: e.target_id, body: updated, isReplay: false },
-        });
-        out.push({ ...r, name: col.config?.name, replacements });
+        const result = { ...r, name: col.config?.name, replacements };
+        out.push(result);
+        work.set(e.target_id, { body: updated, results: [...(work.get(e.target_id)?.results || []), result] });
+    }
+    for (const [id, { body, results }] of work) {
+        const saved = await saveJsBody(id, body);
+        for (const result of results) Object.assign(result, saved);
     }
     return out;
 })()
