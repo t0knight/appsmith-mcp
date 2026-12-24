@@ -1,7 +1,6 @@
 import asyncio
 import atexit
 import json
-import re
 import signal
 from pathlib import Path
 
@@ -602,7 +601,7 @@ async def dump_state(verbose: bool = False) -> dict:
 
 def _last_path_segment(path: str) -> str | None:
     """`Api1.config.headers[0].token` -> `token`: the key the evaluated value is stored under."""
-    segments = [s for s in re.split(r"[.\[\]]", path or "") if s]
+    segments = [s for s in path.replace("[", ".").replace("]", "").split(".") if s]
     return segments[-1] if segments else None
 
 
