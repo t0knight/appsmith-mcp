@@ -9,7 +9,7 @@ class SensitiveKeyTests(unittest.TestCase):
             "password", "dbPassword", "passwd", "pwd", "clientSecret", "client_secret",
             "accessToken", "refresh-token", "bearerToken", "X-Auth-Token", "apiKey",
             "x-api-key", "privateKey", "secretKey", "serviceRoleKey", "Authorization",
-            "Proxy-Authorization", "Cookie", "Set-Cookie", "credentials",
+            "Proxy-Authorization", "Cookie", "Set-Cookie", "credentials", "secretArn",
         ):
             with self.subTest(key=key):
                 self.assertTrue(is_sensitive_key(key))
@@ -18,6 +18,7 @@ class SensitiveKeyTests(unittest.TestCase):
         for key in (
             "username", "host", "port", "databaseName", "url", "accessTokenUrl",
             "authenticationType", "value", "key", "body", "label", "", None,
+            "secretary", "secretaries", "secretaria", "secretario_id",
         ):
             with self.subTest(key=key):
                 self.assertFalse(is_sensitive_key(key))
@@ -72,6 +73,30 @@ class RedactTests(unittest.TestCase):
             {"url": f"postgres://app:{REDACTED}@db.example.com:5432/shop"},
         )
 
+    def test_masks_every_authorization_scheme(self):
+        for text in (
+            "bearer sk-live-1234567890",
+            "Bearer abcdefghijklmnopqrstuvwxyz",
+            "  Basic YWJjZGVmZ2g=  ",
+            "Token 9944b09199c62bcf9418ad846dd0e4bb",
+            "Token token=abc",
+            'Token token="abc", nonce="def"',
+            'Digest username="app", realm="x", response="6629fae4"',
+            "Bearer {{ prefix }}sk-live-1234567890",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(redact({"value": text}), {"value": REDACTED})
+
+    def test_keeps_prose_that_starts_with_a_scheme_name(self):
+        for text in (
+            "Token inválido", "Token inválido ou expirado", "Token expired.", "TOKEN EXPIRED",
+            "token de acesso", "Token re-issued", "Token (optional)", "Token 403",
+            "Token {{ Input1.text }} is invalid", "Basic plan", "Basic Auth", "Basic & Premium",
+            "Digest semanal", "Bearer Token", "Bearer of good news",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(redact({"text": text}), {"text": text})
+
     def test_keeps_binding_references_empty_values_and_flags(self):
         config = {
             "headers": [{"key": "Authorization", "value": "Bearer {{ appsmith.store.token }}"}],
@@ -102,6 +127,8 @@ class RedactTests(unittest.TestCase):
     def test_secret_under_neutral_name_in_unknown_format_is_not_detected(self):
         # Documented limitation: detection is best-effort, based on names and formats.
         self.assertEqual(redact({"config": "hunter2"}), {"config": "hunter2"})
+        # After a scheme name, a short plain word reads as prose ("Basic plan").
+        self.assertEqual(redact({"config": "Bearer hunter"}), {"config": "Bearer hunter"})
 
 
 if __name__ == "__main__":

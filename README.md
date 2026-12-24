@@ -102,10 +102,10 @@ After launching/relaunching Firefox, reconnect the server with `/mcp` so it re-a
 > `dump_state` replace secret-looking values with `[REDACTED]` before returning them: values
 > under secret-like key names (`password`, `token`, `apiKey`, `Authorization`, `Cookie`, ...),
 > `{key, value}` headers and parameters with such a key, API-key authentication values,
-> `Bearer`/`Basic` credentials, JWTs, and passwords embedded in URLs. Detection relies on
-> names and a few formats, so a secret stored under a neutral name (`value`, `config`,
-> `data`, ...) in another format is returned unchanged. It reduces accidental exposure to
-> the agent; it is not a guarantee.
+> `Bearer`/`Basic` credentials, JWTs, and passwords embedded in URLs. Ordinary text such as
+> `Token expired` is kept. Detection relies on names and a few formats, so a secret stored
+> under a neutral name (`value`, `config`, `data`, ...) in another format is returned
+> unchanged. It reduces accidental exposure to the agent; it is not a guarantee.
 
 **Pages**
 
